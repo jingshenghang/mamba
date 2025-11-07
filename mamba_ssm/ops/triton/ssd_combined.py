@@ -788,11 +788,89 @@ class MambaSplitConv1dScanCombinedFn(torch.autograd.Function):
         assert A.shape == (nheads,)
         zx0, z, xBC, dt = torch.split(zxbcdt, [2 * d_nonssm, dim, dim + ngroups * dstate * 2, nheads], dim=-1)
         seq_idx = seq_idx.contiguous() if seq_idx is not None else None
-        xBC_conv = rearrange(
-            causal_conv1d_fwd_function(rearrange_and_update_stride(xBC, "b s d -> b d s"),
-                                                 conv1d_weight, conv1d_bias, seq_idx, None, None, activation in ["silu", "swish"]),
-            "b d s -> b s d"
+        # xBC_conv = rearrange(
+        #     causal_conv1d_fwd_function(rearrange_and_update_stride(xBC, "b s d -> b d s"),
+        #                                          conv1d_weight, conv1d_bias, seq_idx, None, None, activation in ["silu", "swish"]),
+        #     "b d s -> b s d"
+        # )
+        ### new add 
+    
+
+        def causal_conv1d_fwd_function(
+            x: torch.Tensor,         # 输入张量 [batch, dim, seq_len]
+            weight: torch.Tensor,     # 卷积权重 [dim, width]
+            bias: torch.Tensor,       # 偏置项 [dim]
+            activation: bool          # 是否使用 SiLU 激活函数
+        ) -> torch.Tensor:
+            """
+            因果卷积的前向传播函数（通道优先版本）
+            输入数据已按 'b s d -> b d s' 重排
+            """
+            batch, dim, seq_len = x.shape
+            width = weight.shape[1]
+
+            # 1. 初始化输出张量
+            out = torch.zeros_like(x)
+
+            # 2. 处理每个时间步
+            for t in range(seq_len):
+                # 计算卷积所需的输入窗口 [t-width+1, t]
+                start_idx = max(0, t - width + 1)
+                end_idx = t + 1
+
+                # 提取当前时间步的输入窗口 [batch, dim, window_size]
+                window = x[:, :, start_idx:end_idx]
+                window_size = window.shape[2]
+
+                # 获取当前时间步对应的权重 [dim, window_size]
+                # 注：权重需要反转以匹配卷积的时序依赖
+                w = weight[:, :window_size].flip(dims=[1]).unsqueeze(1)  # [dim, 1, window_size]
+
+                # 执行分组卷积 (每个通道独立处理)
+                conv_result = F.conv1d(
+                    window,
+                    w,
+                    groups=dim
+                )  # [batch, dim, 1]
+
+                # 添加偏置项
+                result_t = conv_result.squeeze(2) + bias.unsqueeze(0)
+
+                # 应用激活函数
+                if activation:
+                    result_t = result_t * torch.sigmoid(result_t)  # SiLU
+
+                # 存储结果
+                out[:, :, t] = result_t
+
+            return out
+
+        # 使用示例
+        def causal_conv_operation(xBC, conv1d_weight, conv1d_bias, activation):
+            # 步骤1: 重排输入张量 'b s d -> b d s'
+            x_rearranged = xBC.transpose(1, 2).contiguous()  # [batch, dim, seq_len]
+
+            # 步骤2: 执行因果卷积
+            conv_output = causal_conv1d_fwd_function(
+                x_rearranged,
+                conv1d_weight,
+                conv1d_bias,
+                activation in ["silu", "swish"]
+            )
+
+            # 步骤3: 重排输出张量 'b d s -> b s d'
+            output = conv_output.transpose(1, 2).contiguous()
+            return output
+
+        # 调用示例
+        xBC_conv = causal_conv_operation(
+            xBC, 
+            conv1d_weight, 
+            conv1d_bias, 
+            activation
         )
+        ### new add 
+
         x, B, C = torch.split(xBC_conv, [dim, ngroups * dstate, ngroups * dstate], dim=-1)
         x = rearrange(x, "b l (h p) -> b l h p", h=nheads)
         B = rearrange(B, "b l (g n) -> b l g n", g=ngroups)
